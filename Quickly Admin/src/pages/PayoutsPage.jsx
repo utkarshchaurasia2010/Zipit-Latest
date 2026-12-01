@@ -17,16 +17,19 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  FileText
+  FileText,
+  Settings,
+  Calculator,
+  Save
 } from 'lucide-react';
 import { db, supabase } from '../services/db';
 import { useToast } from '../context/ToastContext';
-import { round2 } from '../utils/commissions';
+import { round2, calculateOrderCommission, DEFAULT_COMMISSION_SETTINGS } from '../utils/commissions';
 import './PayoutsPage.css';
 
 export default function PayoutsPage() {
   const { showToast } = useToast();
-  const [activeTab, setActiveTab] = useState('rider'); // 'rider' | 'shop'
+  const [activeTab, setActiveTab] = useState('rider'); // 'rider' | 'shop' | 'rules'
   const [loading, setLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
@@ -36,6 +39,11 @@ export default function PayoutsPage() {
   const [partners, setPartners] = useState([]);
   const [orders, setOrders] = useState([]);
   const [branding, setBranding] = useState(null);
+
+  // Commission Rules Form State (unified right inside PayoutsPage)
+  const [rulesForm, setRulesForm] = useState({ ...DEFAULT_COMMISSION_SETTINGS });
+  const [savingRules, setSavingRules] = useState(false);
+  const [calculatingPending, setCalculatingPending] = useState(false);
 
   // Filters
   const [datePreset, setDatePreset] = useState('this_month'); // 'today' | 'yesterday' | 'this_week' | 'this_month' | 'custom' | 'all'
@@ -62,11 +70,25 @@ export default function PayoutsPage() {
   const [expandedPartnerIds, setExpandedPartnerIds] = useState(new Set());
 
   useEffect(() => {
-    loadAllData();
+    loadAllData(false);
+
+    const channel = supabase
+      .channel(`payouts-realtime-${Date.now()}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'order_commissions' }, () => {
+        loadAllData(true);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'partner_payouts' }, () => {
+        loadAllData(true);
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
   }, []);
 
-  const loadAllData = async () => {
-    setLoading(true);
+  const loadAllData = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [commsData, payoutsData, codesRes, allOrders, brandData] = await Promise.all([
         db.commissions.getAll(),
@@ -81,14 +103,90 @@ export default function PayoutsPage() {
       setOrders(allOrders || []);
       setBranding(brandData || null);
 
+      if (brandData) {
+        setRulesForm({
+          shop_commission_percent: brandData.shop_commission_percent ?? DEFAULT_COMMISSION_SETTINGS.shop_commission_percent,
+          shop_commission_cap: brandData.shop_commission_cap ?? DEFAULT_COMMISSION_SETTINGS.shop_commission_cap,
+          rider_commission_mode: brandData.rider_commission_mode || DEFAULT_COMMISSION_SETTINGS.rider_commission_mode,
+          rider_commission_percent: brandData.rider_commission_percent ?? DEFAULT_COMMISSION_SETTINGS.rider_commission_percent,
+          rider_commission_min: brandData.rider_commission_min ?? DEFAULT_COMMISSION_SETTINGS.rider_commission_min,
+          rider_commission_max: brandData.rider_commission_max ?? DEFAULT_COMMISSION_SETTINGS.rider_commission_max,
+          rider_flat_amount: brandData.rider_flat_amount ?? DEFAULT_COMMISSION_SETTINGS.rider_flat_amount,
+          rider_distance_addon_3_6km: brandData.rider_distance_addon_3_6km ?? DEFAULT_COMMISSION_SETTINGS.rider_distance_addon_3_6km,
+          rider_distance_addon_6_8km: brandData.rider_distance_addon_6_8km ?? DEFAULT_COMMISSION_SETTINGS.rider_distance_addon_6_8km,
+          store_lat: brandData.store_lat ?? DEFAULT_COMMISSION_SETTINGS.store_lat,
+          store_lng: brandData.store_lng ?? DEFAULT_COMMISSION_SETTINGS.store_lng
+        });
+      }
+
       const isApp = (c) => (c.code && c.code.startsWith('APP-')) || (c.label && (c.label.includes('Application') || c.label.includes('Pending')));
       const validPartners = (codesRes?.data || []).filter(c => !isApp(c) && !['RIDER01', 'RIDER02', 'SHOP01'].includes(c.code));
       setPartners(validPartners);
     } catch (err) {
       console.error('Error loading payout data:', err);
-      showToast('Error loading payouts data: ' + err.message, 'error');
+      if (!silent) showToast('Error loading payouts data: ' + err.message, 'error');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
+    }
+  };
+
+  // Delivered orders that do not yet have an entry in order_commissions
+  const uncalculatedDeliveredOrders = useMemo(() => {
+    const existingIds = new Set((commissions || []).map(c => c.order_id));
+    return (orders || []).filter(o =>
+      (o.status || '').toLowerCase() === 'delivered' && !existingIds.has(o.id)
+    );
+  }, [orders, commissions]);
+
+  const handleCalculatePendingAll = async () => {
+    if (uncalculatedDeliveredOrders.length === 0) {
+      showToast('All delivered orders are already calculated.', 'info');
+      return;
+    }
+    setCalculatingPending(true);
+    try {
+      const currentSettings = { ...(branding || {}), ...rulesForm };
+      const results = uncalculatedDeliveredOrders.map(order =>
+        calculateOrderCommission(order, new Map(), currentSettings)
+      );
+      await db.commissions.saveBulk(results);
+      showToast(`Calculated commissions for ${results.length} delivered orders.`, 'success');
+      await loadAllData(true);
+    } catch (err) {
+      console.error('Bulk calculate error:', err);
+      showToast('Failed to calculate commissions: ' + err.message, 'error');
+    } finally {
+      setCalculatingPending(false);
+    }
+  };
+
+  const handleSaveRules = async (e) => {
+    e.preventDefault();
+    setSavingRules(true);
+    try {
+      const latestBranding = (await db.branding.get()) || branding || {};
+      const updatedBranding = {
+        ...latestBranding,
+        ...rulesForm
+      };
+      await db.branding.update(updatedBranding);
+      setBranding(updatedBranding);
+      try {
+        await supabase.from('admin_audit_logs').insert([{
+          action: 'UPDATE_COMMISSION_RULES',
+          entity_type: 'settings',
+          entity_id: 'commission_rules',
+          details: rulesForm,
+          performed_by: 'Super Admin',
+          performed_at: new Date().toISOString()
+        }]);
+      } catch (_) {}
+      showToast('Commission rules saved. Future calculations will use these rates.', 'success');
+    } catch (err) {
+      console.error('Save rules error:', err);
+      showToast('Failed to save rules: ' + err.message, 'error');
+    } finally {
+      setSavingRules(false);
     }
   };
 
@@ -192,6 +290,8 @@ export default function PayoutsPage() {
         totalEarned: 0,
         totalPaid: 0,
         balanceDue: 0,
+        codHeldPending: 0,
+        netPayable: 0,
         commissionsList: [],
         payoutsList: []
       });
@@ -213,6 +313,8 @@ export default function PayoutsPage() {
           totalEarned: 0,
           totalPaid: 0,
           balanceDue: 0,
+          codHeldPending: 0,
+          netPayable: 0,
           commissionsList: [],
           payoutsList: []
         });
@@ -238,12 +340,26 @@ export default function PayoutsPage() {
       }
     });
 
-    // Compute balance due per partner (Earned from pending commissions)
+    // Compute balance due & COD cash held per partner
     summaryMap.forEach(item => {
-      const pendingEarned = item.commissionsList
-        .filter(c => c.status === 'pending')
+      const pendingComms = item.commissionsList.filter(c => c.status === 'pending');
+      const pendingEarned = pendingComms
         .reduce((sum, c) => sum + (activeTab === 'rider' ? Number(c.rider_share || 0) : Number(c.shop_share || 0)), 0);
       item.balanceDue = round2(pendingEarned);
+
+      if (activeTab === 'rider') {
+        const pendingCod = pendingComms.reduce((sum, c) => {
+          const ord = ordersMap.get(c.order_id);
+          if (!ord) return sum;
+          const isCod = (ord.payment_method || 'COD').toUpperCase() === 'COD';
+          return sum + (isCod ? Number(ord.total || 0) : 0);
+        }, 0);
+        item.codHeldPending = round2(pendingCod);
+        item.netPayable = round2(item.balanceDue - item.codHeldPending);
+      } else {
+        item.codHeldPending = 0;
+        item.netPayable = item.balanceDue;
+      }
     });
 
     let results = Array.from(summaryMap.values());
@@ -259,7 +375,7 @@ export default function PayoutsPage() {
     }
 
     return results;
-  }, [activeTabPartners, filteredCommissions, payouts, activeTab, searchQuery]);
+  }, [activeTabPartners, filteredCommissions, payouts, activeTab, searchQuery, ordersMap]);
 
   // Overall Totals
   const overallMetrics = useMemo(() => {
@@ -319,7 +435,11 @@ export default function PayoutsPage() {
     try {
       const partnerType = activeTab === 'rider' ? 'rider' : 'shop';
       const orderIds = payoutModalTarget.pendingOrders.map(c => c.order_id);
-      const totalAmount = payoutModalTarget.balanceDue;
+      const netAmount = activeTab === 'rider' ? payoutModalTarget.netPayable : payoutModalTarget.balanceDue;
+      const totalAmount = Math.max(0, round2(netAmount));
+      const codNote = (activeTab === 'rider' && payoutModalTarget.codHeldPending > 0)
+        ? ` [Earned ₹${payoutModalTarget.balanceDue} - COD Held ₹${payoutModalTarget.codHeldPending}]`
+        : '';
 
       const pStart = dateRangeBounds.start ? dateRangeBounds.start.toISOString() : new Date(Date.now() - 30 * 86400000).toISOString();
       const pEnd = dateRangeBounds.end ? dateRangeBounds.end.toISOString() : new Date().toISOString();
@@ -331,7 +451,7 @@ export default function PayoutsPage() {
         period_end: pEnd,
         total_amount: totalAmount,
         payment_mode: payoutForm.payment_mode,
-        reference_note: payoutForm.reference_note || `Payout via ${payoutForm.payment_mode.toUpperCase()}`,
+        reference_note: `${payoutForm.reference_note || `Settled via ${payoutForm.payment_mode.toUpperCase()}`}${codNote}`.trim(),
         created_by: 'Super Admin',
         order_ids: orderIds
       });
@@ -470,7 +590,25 @@ export default function PayoutsPage() {
           </p>
         </div>
 
-        <div className="payouts-header-actions">
+        <div className="payouts-header-actions" style={{ flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={handleCalculatePendingAll}
+            disabled={calculatingPending || uncalculatedDeliveredOrders.length === 0}
+            className="payouts-square-btn primary"
+            style={uncalculatedDeliveredOrders.length === 0 ? { opacity: 0.55, cursor: 'default' } : undefined}
+            title="Calculate commissions for delivered orders not yet recorded"
+          >
+            <Calculator size={15} />
+            <span>
+              {calculatingPending
+                ? 'Calculating...'
+                : uncalculatedDeliveredOrders.length > 0
+                  ? `Calculate Pending (${uncalculatedDeliveredOrders.length})`
+                  : 'All Delivered Calculated'}
+            </span>
+          </button>
+
           <button 
             type="button" 
             onClick={handleManualRefresh}
@@ -482,26 +620,28 @@ export default function PayoutsPage() {
             <span>Sync</span>
           </button>
 
-          <button 
-            type="button" 
-            onClick={handleExportAllCommissionsCSV}
-            className="payouts-square-btn primary"
-            title="Export CSV of all commissions in date range"
-          >
-            <Download size={15} />
-            <span>Export CSV</span>
-          </button>
+          {activeTab !== 'rules' && (
+            <button 
+              type="button" 
+              onClick={handleExportAllCommissionsCSV}
+              className="payouts-square-btn outline"
+              title="Export CSV of all commissions in date range"
+            >
+              <Download size={15} />
+              <span>Export CSV</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* 2. Partner Type Tabs */}
+      {/* 2. Tabs */}
       <div className="payouts-tabs-bar">
         <button 
           className={`payout-tab-btn ${activeTab === 'rider' ? 'active' : ''}`}
           onClick={() => { setActiveTab('rider'); setSelectedPartnerId('all'); }}
         >
           <Bike size={18} />
-          <span>Riders Fleet ({partners.filter(p => p.role === 'rider').length})</span>
+          <span>Riders ({partners.filter(p => p.role === 'rider').length})</span>
         </button>
 
         <button 
@@ -509,10 +649,180 @@ export default function PayoutsPage() {
           onClick={() => { setActiveTab('shop'); setSelectedPartnerId('all'); }}
         >
           <Store size={18} />
-          <span>Dark Stores & Shops ({partners.filter(p => p.role === 'shopkeeper').length})</span>
+          <span>Shops ({partners.filter(p => p.role === 'shopkeeper').length})</span>
+        </button>
+
+        <button 
+          className={`payout-tab-btn ${activeTab === 'rules' ? 'active' : ''}`}
+          onClick={() => setActiveTab('rules')}
+        >
+          <Settings size={18} />
+          <span>Commission Rules</span>
         </button>
       </div>
 
+      {activeTab === 'rules' ? (
+        <form onSubmit={handleSaveRules} className="payouts-rules-card">
+          <div className="payouts-rules-grid">
+            <div className="payouts-rules-subcard">
+              <div className="rules-subcard-title">
+                <Store size={16} color="#15803d" />
+                <h3>Shopkeeper Payout (Model B)</h3>
+              </div>
+              <p className="rules-subcard-desc">
+                Platform deducts this fee from the basket subtotal. The shopkeeper receives the remainder.
+              </p>
+              <div className="rules-fields-grid">
+                <div className="rules-field">
+                  <label>Platform Fee (%)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    value={rulesForm.shop_commission_percent}
+                    onChange={e => setRulesForm(prev => ({ ...prev, shop_commission_percent: parseFloat(e.target.value) || 0 }))}
+                  />
+                </div>
+                <div className="rules-field">
+                  <label>Max Fee Cap (₹ / order, 0 = no cap)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={rulesForm.shop_commission_cap}
+                    onChange={e => setRulesForm(prev => ({ ...prev, shop_commission_cap: parseFloat(e.target.value) || 0 }))}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="payouts-rules-subcard">
+              <div className="rules-subcard-title">
+                <Bike size={16} color="#0284c7" />
+                <h3>Rider Delivery Payout & Distance Tiers</h3>
+              </div>
+              <p className="rules-subcard-desc">
+                Base payout per delivery plus distance slab add-ons. COD cash collected is netted automatically in the Riders tab.
+              </p>
+              <div className="rules-fields-grid">
+                <div className="rules-field">
+                  <label>Calculation Mode</label>
+                  <select
+                    value={rulesForm.rider_commission_mode}
+                    onChange={e => setRulesForm(prev => ({ ...prev, rider_commission_mode: e.target.value }))}
+                  >
+                    <option value="percent">Percentage (% with Min/Max)</option>
+                    <option value="flat">Flat Amount (₹ per order)</option>
+                  </select>
+                </div>
+
+                {rulesForm.rider_commission_mode === 'flat' ? (
+                  <div className="rules-field">
+                    <label>Flat Base Payout (₹)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={rulesForm.rider_flat_amount}
+                      onChange={e => setRulesForm(prev => ({ ...prev, rider_flat_amount: parseFloat(e.target.value) || 0 }))}
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div className="rules-field">
+                      <label>Rider Commission (%)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="100"
+                        step="0.5"
+                        value={rulesForm.rider_commission_percent}
+                        onChange={e => setRulesForm(prev => ({ ...prev, rider_commission_percent: parseFloat(e.target.value) || 0 }))}
+                      />
+                    </div>
+                    <div className="rules-field">
+                      <label>Min Payout Floor (₹)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={rulesForm.rider_commission_min}
+                        onChange={e => setRulesForm(prev => ({ ...prev, rider_commission_min: parseFloat(e.target.value) || 0 }))}
+                      />
+                    </div>
+                    <div className="rules-field">
+                      <label>Max Payout Cap (₹)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={rulesForm.rider_commission_max}
+                        onChange={e => setRulesForm(prev => ({ ...prev, rider_commission_max: parseFloat(e.target.value) || 0 }))}
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div className="rules-field">
+                  <label>Distance Add-on: 3–6 km (+₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={rulesForm.rider_distance_addon_3_6km}
+                    onChange={e => setRulesForm(prev => ({ ...prev, rider_distance_addon_3_6km: parseFloat(e.target.value) || 0 }))}
+                  />
+                </div>
+                <div className="rules-field">
+                  <label>Distance Add-on: 6–8 km (+₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    value={rulesForm.rider_distance_addon_6_8km}
+                    onChange={e => setRulesForm(prev => ({ ...prev, rider_distance_addon_6_8km: parseFloat(e.target.value) || 0 }))}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {(() => {
+            const sampleSub = 300;
+            const rawFee = (sampleSub * Number(rulesForm.shop_commission_percent || 0)) / 100;
+            const cap = Number(rulesForm.shop_commission_cap || 0);
+            const platformFee = cap > 0 ? Math.min(cap, rawFee) : rawFee;
+            const shopPayout = Math.max(0, sampleSub - platformFee);
+            const baseRider = rulesForm.rider_commission_mode === 'flat'
+              ? Number(rulesForm.rider_flat_amount || 0)
+              : Math.min(
+                  Number(rulesForm.rider_commission_max || 0),
+                  Math.max(Number(rulesForm.rider_commission_min || 0), (sampleSub * Number(rulesForm.rider_commission_percent || 0)) / 100)
+                );
+            return (
+              <div className="rules-preview-bar">
+                <span className="rules-preview-label">Sample ₹300 Basket:</span>
+                <div className="rules-preview-items">
+                  <span>Platform Fee: <strong>₹{round2(platformFee)}</strong></span>
+                  <span>Shop Payout: <strong>₹{round2(shopPayout)}</strong></span>
+                  <span>Rider (0–3 km): <strong>₹{round2(baseRider)}</strong></span>
+                  <span>Rider (3–6 km): <strong>₹{round2(baseRider + Number(rulesForm.rider_distance_addon_3_6km || 0))}</strong></span>
+                  <span>Rider (6–8 km): <strong>₹{round2(baseRider + Number(rulesForm.rider_distance_addon_6_8km || 0))}</strong></span>
+                </div>
+              </div>
+            );
+          })()}
+
+          <div className="rules-actions-row">
+            <button type="submit" disabled={savingRules} className="payouts-square-btn primary">
+              <Save size={15} />
+              <span>{savingRules ? 'Saving Rules...' : 'Save Commission Rules'}</span>
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
       {/* 3. Metric KPI Cards */}
       <div className="payouts-kpi-grid">
         <div className="payouts-kpi-card earned">
@@ -648,14 +958,16 @@ export default function PayoutsPage() {
                 <th>Delivered Orders</th>
                 <th>Basket Value</th>
                 <th>Total Earned</th>
+                {activeTab === 'rider' && <th>COD Held (Pending)</th>}
                 <th>Already Paid</th>
-                <th>Balance Due</th>
+                <th>{activeTab === 'rider' ? 'Net Balance' : 'Balance Due'}</th>
                 <th style={{ textAlign: 'right' }}>Actions</th>
               </tr>
             </thead>
             <tbody>
               {partnerSummaries.map(item => {
                 const isExpanded = expandedPartnerIds.has(item.partner_code);
+                const netDue = activeTab === 'rider' ? item.netPayable : item.balanceDue;
                 return (
                   <React.Fragment key={item.partner_code}>
                     <tr className={`partner-summary-row ${isExpanded ? 'expanded' : ''}`}>
@@ -682,12 +994,25 @@ export default function PayoutsPage() {
                       <td>
                         <span style={{ fontWeight: '800', color: '#15803d' }}>₹{item.totalEarned}</span>
                       </td>
+                      {activeTab === 'rider' && (
+                        <td>
+                          <span style={{ fontWeight: '700', color: item.codHeldPending > 0 ? '#d97706' : 'var(--color-text-light, #64748b)' }}>
+                            ₹{item.codHeldPending}
+                          </span>
+                        </td>
+                      )}
                       <td>₹{item.totalPaid}</td>
                       <td>
-                        {item.balanceDue > 0 ? (
-                          <span className="balance-due-badge">₹{item.balanceDue} Due</span>
-                        ) : (
+                        {item.balanceDue === 0 ? (
                           <span className="balance-cleared-badge">Cleared (₹0)</span>
+                        ) : netDue > 0 ? (
+                          <span className="balance-due-badge">Pay ₹{netDue}</span>
+                        ) : netDue < 0 ? (
+                          <span style={{ display: 'inline-block', padding: '4px 9px', borderRadius: '6px', fontSize: '12px', fontWeight: 800, background: '#fee2e2', color: '#b91c1c', border: '1px solid #fca5a5' }}>
+                            Owes ₹{Math.abs(netDue)}
+                          </span>
+                        ) : (
+                          <span className="balance-cleared-badge">Settled via COD</span>
                         )}
                       </td>
                       <td style={{ textAlign: 'right' }}>
@@ -699,7 +1024,7 @@ export default function PayoutsPage() {
                               className="payouts-square-btn pay-action"
                               title="Settle balance and mark as paid"
                             >
-                              <Check size={14} /> Pay ₹{item.balanceDue}
+                              <Check size={14} /> {netDue >= 0 ? `Pay ₹${netDue}` : `Collect ₹${Math.abs(netDue)}`}
                             </button>
                           )}
 
@@ -787,6 +1112,8 @@ export default function PayoutsPage() {
           </table>
         )}
       </div>
+        </>
+      )}
 
       {/* 6. MODAL: Mark As Paid Dialog */}
       {payoutModalTarget && (
@@ -816,9 +1143,23 @@ export default function PayoutsPage() {
                   <span>Eligible Orders:</span>
                   <span>{payoutModalTarget.pendingOrders.length} pending orders</span>
                 </div>
+                {activeTab === 'rider' && payoutModalTarget.codHeldPending > 0 && (
+                  <>
+                    <div className="info-row">
+                      <span>Pending Earnings:</span>
+                      <span>₹{payoutModalTarget.balanceDue}</span>
+                    </div>
+                    <div className="info-row">
+                      <span>Less COD Cash Held:</span>
+                      <span style={{ color: '#d97706', fontWeight: 700 }}>− ₹{payoutModalTarget.codHeldPending}</span>
+                    </div>
+                  </>
+                )}
                 <div className="info-row total-row">
-                  <span>Total Settlement Amount:</span>
-                  <span className="payout-amt">₹{payoutModalTarget.balanceDue}</span>
+                  <span>{activeTab === 'rider' && payoutModalTarget.netPayable < 0 ? 'COD Cash to Collect from Rider:' : 'Net Settlement Amount:'}</span>
+                  <span className="payout-amt" style={{ color: activeTab === 'rider' && payoutModalTarget.netPayable < 0 ? '#dc2626' : '#16a34a' }}>
+                    ₹{Math.abs(activeTab === 'rider' ? payoutModalTarget.netPayable : payoutModalTarget.balanceDue)}
+                  </span>
                 </div>
               </div>
 

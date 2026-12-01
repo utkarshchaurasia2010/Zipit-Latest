@@ -1,8 +1,9 @@
 /**
- * Commissions & Payouts Calculation Engine
+ * Commissions & Payouts Calculation Engine (Model B - Marketplace Kirana + Rider Plan B)
  * 
  * Rules & Formulas:
- * 1. shop_share = MIN(shop_commission_cap, subtotal * shop_commission_percent / 100)  [skip cap if cap = 0]
+ * 1. platform_shop_fee = MIN(shop_commission_cap, subtotal * shop_commission_percent / 100)  [skip cap if cap = 0]
+ *    shop_share (Shopkeeper Payout) = MAX(0, subtotal - platform_shop_fee)
  * 2. rider_share:
  *    percent mode: MIN(rider_commission_max, MAX(rider_commission_min, subtotal * rider_commission_percent / 100))
  *    flat mode: rider_flat_amount
@@ -11,11 +12,9 @@
  *      3 - 6 km: rider_distance_addon_3_6km
  *      6 - 8 km: rider_distance_addon_6_8km
  *    (Store pickup orders have no rider -> rider_share = 0)
- * 3. wholesale_cost = sum of (product cost_price * quantity)
- *    If missing for any item, mark order "cost missing" and platform_share = null.
- * 4. platform_share = subtotal - wholesale_cost + delivery_fee_charged (+ small_order_fee if any) - shop_share - rider_share
- * 5. All monetary calculations rounded to 2 decimal places.
- * 6. Cancelled or refunded orders set commission status = 'void' and excluded from payouts.
+ * 3. platform_share = (subtotal - shop_share) + delivery_fee_charged (+ small_order_fee if any) - rider_share
+ * 4. All monetary calculations rounded to 2 decimal places.
+ * 5. Cancelled or refunded orders set commission status = 'void' and excluded from payouts.
  */
 
 export const DEFAULT_COMMISSION_SETTINGS = {
@@ -68,17 +67,25 @@ export const calculateDistanceKm = (order, settings = {}) => {
 };
 
 /**
- * Calculate Shopkeeper Share
+ * Calculate Platform Fee deducted from Shopkeeper (Model B)
  */
-export const calculateShopShare = (subtotal, settings = {}) => {
+export const calculateShopCommissionFee = (subtotal, settings = {}) => {
   const percent = Number(settings.shop_commission_percent ?? DEFAULT_COMMISSION_SETTINGS.shop_commission_percent);
   const cap = Number(settings.shop_commission_cap ?? DEFAULT_COMMISSION_SETTINGS.shop_commission_cap);
 
-  const rawShare = (subtotal * percent) / 100;
+  const rawFee = (subtotal * percent) / 100;
   if (cap > 0) {
-    return round2(Math.min(cap, rawShare));
+    return round2(Math.min(cap, rawFee));
   }
-  return round2(rawShare);
+  return round2(rawFee);
+};
+
+/**
+ * Calculate Shopkeeper Share (Model B: Subtotal minus Platform Fee)
+ */
+export const calculateShopShare = (subtotal, settings = {}) => {
+  const fee = calculateShopCommissionFee(subtotal, settings);
+  return round2(Math.max(0, subtotal - fee));
 };
 
 /**
@@ -118,19 +125,18 @@ export const calculateRiderShare = (subtotal, distanceKm = 0, isPickup = false, 
 };
 
 /**
- * Calculate total wholesale cost from order items using products map (or item.cost_price fallback)
+ * Optional wholesale cost helper (retained for backwards compatibility; not required in Model B)
  */
 export const calculateWholesaleCost = (items = [], productsMap = new Map()) => {
   if (!items || items.length === 0) return { cost: 0, costMissing: false };
 
   let totalCost = 0;
-  let costMissing = false;
+  let hasAnyCost = false;
 
   for (const item of items) {
     const qty = Number(item.quantity || item.qty) || 1;
     let costPrice = null;
 
-    // Check item snapshot first
     if (typeof item.cost_price === 'number' && item.cost_price >= 0) {
       costPrice = item.cost_price;
     } else if (productsMap && item.id && productsMap.has(item.id)) {
@@ -140,28 +146,25 @@ export const calculateWholesaleCost = (items = [], productsMap = new Map()) => {
       }
     }
 
-    if (costPrice === null || costPrice === undefined) {
-      costMissing = true;
-    } else {
+    if (costPrice !== null && costPrice !== undefined) {
+      hasAnyCost = true;
       totalCost += costPrice * qty;
     }
   }
 
   return {
-    cost: costMissing ? null : round2(totalCost),
-    costMissing
+    cost: hasAnyCost ? round2(totalCost) : 0,
+    costMissing: false
   };
 };
 
 /**
- * Calculate platform share:
- * platform_share = subtotal - wholesale_cost + delivery_fee_charged (+ small_order_fee if any) - shop_share - rider_share
+ * Calculate platform share (Model B):
+ * platform_share = (subtotal - shop_share) + delivery_fee + small_order_fee - rider_share
  */
-export const calculatePlatformShare = ({ subtotal, wholesaleCost, deliveryFee = 0, smallOrderFee = 0, shopShare = 0, riderShare = 0 }) => {
-  if (wholesaleCost === null || wholesaleCost === undefined) {
-    return null; // Cost missing
-  }
-  const net = subtotal - wholesaleCost + Number(deliveryFee || 0) + Number(smallOrderFee || 0) - shopShare - riderShare;
+export const calculatePlatformShare = ({ subtotal, deliveryFee = 0, smallOrderFee = 0, shopShare = 0, riderShare = 0 }) => {
+  const platformFeeFromShop = subtotal - shopShare;
+  const net = platformFeeFromShop + Number(deliveryFee || 0) + Number(smallOrderFee || 0) - riderShare;
   return round2(net);
 };
 
@@ -173,7 +176,6 @@ export const calculateOrderSubtotal = (order) => {
     return round2(Number(order?.total || 0) - Number(order?.delivery_fee || order?.deliveryCharge || 0));
   }
   const itemsSubtotal = order.items.reduce((sum, item) => {
-    // Exclude cancelled/refunded substitute items
     if (item.status === 'REFUND_REQUESTED' || item.status === 'REFUNDED_SUBSTITUTE' || item.is_refund_chosen) {
       return sum;
     }
@@ -186,11 +188,10 @@ export const calculateOrderSubtotal = (order) => {
 };
 
 /**
- * Main idempotency calculation function for a single order
+ * Main idempotency calculation function for a single order (Model B)
  */
 export const calculateOrderCommission = (order, productsMap = new Map(), customSettings = {}) => {
   const settings = { ...DEFAULT_COMMISSION_SETTINGS, ...customSettings };
-  const isDelivered = (order.status || '').toLowerCase() === 'delivered';
   const isVoid = ['cancelled', 'refunded', 'cancellation requested', 'refund initiated'].includes((order.status || '').toLowerCase()) ||
                  order.substitution_status === 'CANCELLED' ||
                  order.substitution_status === 'REFUNDED';
@@ -204,11 +205,10 @@ export const calculateOrderCommission = (order, productsMap = new Map(), customS
 
   const shopShare = calculateShopShare(subtotal, settings);
   const riderShare = calculateRiderShare(subtotal, distanceKm, isPickup, settings);
+  const { cost: wholesaleCost } = calculateWholesaleCost(order.items, productsMap);
 
-  const { cost: wholesaleCost, costMissing } = calculateWholesaleCost(order.items, productsMap);
   const platformShare = calculatePlatformShare({
     subtotal,
-    wholesaleCost,
     deliveryFee,
     smallOrderFee,
     shopShare,
@@ -216,6 +216,7 @@ export const calculateOrderCommission = (order, productsMap = new Map(), customS
   });
 
   const ratesSnapshot = {
+    model: 'MODEL_B_MARKETPLACE',
     shop_commission_percent: settings.shop_commission_percent,
     shop_commission_cap: settings.shop_commission_cap,
     rider_commission_mode: settings.rider_commission_mode,
@@ -227,7 +228,7 @@ export const calculateOrderCommission = (order, productsMap = new Map(), customS
     rider_distance_addon_6_8km: settings.rider_distance_addon_6_8km,
     distance_km: distanceKm,
     is_pickup: isPickup,
-    cost_missing: costMissing
+    cost_missing: false
   };
 
   const status = isVoid ? 'void' : 'pending';
@@ -238,7 +239,7 @@ export const calculateOrderCommission = (order, productsMap = new Map(), customS
     rider_id: isPickup ? null : (order.accepted_by_rider || null),
     subtotal,
     wholesale_cost: wholesaleCost,
-    cost_missing: costMissing,
+    cost_missing: false,
     delivery_fee: deliveryFee,
     small_order_fee: smallOrderFee,
     shop_share: isVoid ? 0 : shopShare,

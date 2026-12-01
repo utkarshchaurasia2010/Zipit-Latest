@@ -82,16 +82,46 @@ export default function OrderIncomingModal({ role, onOrderAccepted }) {
             onlineRiders = (statusList || []).filter(r => r.is_online);
           } catch (_) {}
 
+          // Filter out orders this rider recently timed out on (90s cooldown so other riders can claim)
+          let timedOutMap = {};
+          try {
+            timedOutMap = JSON.parse(localStorage.getItem('timed_out_orders') || '{}');
+          } catch (_) {
+            timedOutMap = {};
+          }
+          const nowMs = Date.now();
+          const eligibleOrders = nonPickupOrders.filter(o => {
+            const expiredAt = timedOutMap[o.id];
+            return !expiredAt || (nowMs - expiredAt) > 90000;
+          });
+
           let candidateOrder = null;
           let matchedZoneForOrder = null;
 
-          if (activeZones.length > 0 && nonPickupOrders.length > 0) {
+          if (activeZones.length > 0 && eligibleOrders.length > 0) {
             const riderCode = localStorage.getItem('zipit_sales_code') || localStorage.getItem('partner_code');
             const riderLat = Number(localStorage.getItem('rider_lat') || 0);
             const riderLng = Number(localStorage.getItem('rider_lng') || 0);
             const hasRiderLocation = !isNaN(riderLat) && !isNaN(riderLng) && (riderLat !== 0 || riderLng !== 0);
 
-            for (const order of nonPickupOrders) {
+            const findNearestOnlineRider = (targetLat, targetLng) => {
+              let nearestRiderCode = null;
+              let minDistance = Infinity;
+              for (const r of onlineRiders) {
+                const rLat = Number(r.current_lat);
+                const rLng = Number(r.current_lng);
+                if (!isNaN(rLat) && !isNaN(rLng) && (rLat !== 0 || rLng !== 0)) {
+                  const dist = calculateDistanceKm(targetLat, targetLng, rLat, rLng);
+                  if (dist < minDistance) {
+                    minDistance = dist;
+                    nearestRiderCode = r.rider_code;
+                  }
+                }
+              }
+              return { nearestRiderCode, minDistance };
+            };
+
+            for (const order of eligibleOrders) {
               const oLat = Number(order.delivery_address?.lat);
               const oLng = Number(order.delivery_address?.lng);
               const matchedZone = (!isNaN(oLat) && !isNaN(oLng)) 
@@ -100,7 +130,6 @@ export default function OrderIncomingModal({ role, onOrderAccepted }) {
 
               if (matchedZone) {
                 const assignedRidersList = Array.isArray(matchedZone.assigned_riders) ? matchedZone.assigned_riders : [];
-                // Check if any assigned rider is online
                 const onlineAssignedRiders = onlineRiders.filter(r => assignedRidersList.includes(r.rider_code));
 
                 if (onlineAssignedRiders.length > 0) {
@@ -114,29 +143,12 @@ export default function OrderIncomingModal({ role, onOrderAccepted }) {
                     break;
                   }
                 } else {
-                  // NO assigned rider online in this zone! Alert nearest rider of the zone
+                  // NO assigned rider online in this zone: alert nearest online rider
                   const zoneCenter = calculatePolygonCenter(matchedZone.polygon);
                   const targetLat = (!isNaN(oLat) && oLat !== 0) ? oLat : zoneCenter[0];
                   const targetLng = (!isNaN(oLng) && oLng !== 0) ? oLng : zoneCenter[1];
+                  const { nearestRiderCode, minDistance } = findNearestOnlineRider(targetLat, targetLng);
 
-                  let nearestRiderCode = null;
-                  let minDistance = Infinity;
-
-                  if (onlineRiders.length > 0) {
-                    for (const r of onlineRiders) {
-                      const rLat = Number(r.current_lat);
-                      const rLng = Number(r.current_lng);
-                      if (!isNaN(rLat) && !isNaN(rLng) && (rLat !== 0 || rLng !== 0)) {
-                        const dist = calculateDistanceKm(targetLat, targetLng, rLat, rLng);
-                        if (dist < minDistance) {
-                          minDistance = dist;
-                          nearestRiderCode = r.rider_code;
-                        }
-                      }
-                    }
-                  }
-
-                  // If this rider is the nearest online rider to the zone:
                   if (!nearestRiderCode || nearestRiderCode === riderCode) {
                     candidateOrder = order;
                     matchedZoneForOrder = {
@@ -147,13 +159,28 @@ export default function OrderIncomingModal({ role, onOrderAccepted }) {
                     break;
                   }
                 }
+              } else {
+                // Order is inside store geofence radius but outside all drawn polygons -> dispatch to nearest online rider immediately
+                const targetLat = (!isNaN(oLat) && oLat !== 0) ? oLat : 25.5788;
+                const targetLng = (!isNaN(oLng) && oLng !== 0) ? oLng : 83.5780;
+                const { nearestRiderCode, minDistance } = findNearestOnlineRider(targetLat, targetLng);
+
+                if (!nearestRiderCode || nearestRiderCode === riderCode) {
+                  candidateOrder = order;
+                  matchedZoneForOrder = {
+                    name: 'Standard Geofence',
+                    isNearestFallback: Boolean(nearestRiderCode),
+                    distanceToZoneKm: minDistance !== Infinity ? Math.round(minDistance * 10) / 10 : null
+                  };
+                  break;
+                }
               }
             }
 
-            // Fallback: if order remains unclaimed for > 3 mins, allow broadcast to prevent customer delays
+            // Fallback: if order remains unclaimed for > 3 mins since becoming ready/updated, allow broadcast
             if (!candidateOrder && nonPickupOrders.length > 0) {
               const threeMinsAgo = new Date(Date.now() - 3 * 60 * 1000).toISOString();
-              const urgentOrder = nonPickupOrders.find(o => o.created_at <= threeMinsAgo);
+              const urgentOrder = nonPickupOrders.find(o => (o.updated_at || o.created_at) <= threeMinsAgo);
               if (urgentOrder) {
                 candidateOrder = urgentOrder;
                 const uLat = Number(urgentOrder.delivery_address?.lat);
@@ -162,7 +189,7 @@ export default function OrderIncomingModal({ role, onOrderAccepted }) {
               }
             }
           } else {
-            candidateOrder = nonPickupOrders.length > 0 ? nonPickupOrders[0] : null;
+            candidateOrder = eligibleOrders.length > 0 ? eligibleOrders[0] : null;
           }
 
           setOrderZone(matchedZoneForOrder);
@@ -188,8 +215,18 @@ export default function OrderIncomingModal({ role, onOrderAccepted }) {
       })
       .subscribe();
 
+    const handleWakeSync = () => {
+      if (document.visibilityState === 'visible') {
+        checkUnclaimedOrders();
+      }
+    };
+    document.addEventListener('visibilitychange', handleWakeSync);
+    window.addEventListener('online', handleWakeSync);
+
     return () => {
       supabase.removeChannel(channel);
+      document.removeEventListener('visibilitychange', handleWakeSync);
+      window.removeEventListener('online', handleWakeSync);
       stopSiren();
     };
   }, [role]);

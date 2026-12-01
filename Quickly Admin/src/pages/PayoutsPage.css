@@ -788,3 +788,139 @@
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   Unified Commission Rules Tab (Inside PayoutsPage)
+   ========================================================================== */
+.payouts-rules-card {
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 12px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.payouts-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.payouts-rules-subcard {
+  background: var(--color-surface-muted, #f8fafc);
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rules-subcard-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rules-subcard-title h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--color-text, #0f172a);
+}
+
+.rules-subcard-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--color-text-light, #64748b);
+  line-height: 1.45;
+}
+
+.rules-fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.rules-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rules-field label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--color-text, #334155);
+}
+
+.rules-field input,
+.rules-field select {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--color-border, #cbd5e1);
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #0f172a);
+  font-size: 13.5px;
+  font-weight: 600;
+  box-sizing: border-box;
+}
+
+.rules-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(12, 131, 31, 0.06);
+  border: 1px solid rgba(12, 131, 31, 0.22);
+}
+
+.rules-preview-label {
+  font-size: 12px;
+  font-weight: 800;
+  color: #0c831f;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.rules-preview-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--color-text, #0f172a);
+}
+
+.rules-preview-items span {
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border, #e2e8f0);
+  padding: 4px 10px;
+  border-radius: 6px;
+}
+
+.rules-actions-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 600px) {
+  .payouts-rules-card {
+    padding: 14px;
+  }
+
+  .payouts-rules-grid,
+  .rules-fields-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .rules-actions-row .payouts-square-btn {
+    width: 100%;
+    justify-content: center;
+  }
+}

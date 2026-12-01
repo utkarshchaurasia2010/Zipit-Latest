@@ -225,6 +225,7 @@ const AdminDashboard = ({ initialTab }) => {
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
           if (payload?.new) {
             setData(prev => [payload.new, ...prev.filter(item => item.id !== payload.new.id)]);
+            fetchData(true);
           }
         })
         .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'orders' }, (payload) => {
@@ -275,7 +276,7 @@ const AdminDashboard = ({ initialTab }) => {
         currentPMap = freshMap;
       }
       let currentBrand = brandingConfig;
-      if (!currentBrand || !currentBrand.shop_commission_percent) {
+      if (!currentBrand || currentBrand.shop_commission_percent === undefined) {
         const b = await db.branding.get();
         if (b) {
           setBrandingConfig(b);
@@ -298,7 +299,7 @@ const AdminDashboard = ({ initialTab }) => {
   const handleBulkCalculateCommissions = async () => {
     const uncalcDelivered = data.filter(o => 
       (o.status || '').toLowerCase() === 'delivered' && 
-      (!commissionsMap[o.id] || commissionsMap[o.id].status === 'void')
+      !commissionsMap[o.id]
     );
 
     if (uncalcDelivered.length === 0) {
@@ -317,7 +318,7 @@ const AdminDashboard = ({ initialTab }) => {
         currentPMap = freshMap;
       }
       let currentBrand = brandingConfig;
-      if (!currentBrand || !currentBrand.shop_commission_percent) {
+      if (!currentBrand || currentBrand.shop_commission_percent === undefined) {
         const b = await db.branding.get();
         if (b) {
           setBrandingConfig(b);
@@ -948,16 +949,16 @@ const AdminDashboard = ({ initialTab }) => {
           marginBottom: '20px',
           background: 'var(--color-surface, #ffffff)',
           border: '1px solid var(--color-border, #e2e8f0)',
-          borderRadius: '8px',
+          borderRadius: '12px',
           padding: '16px 20px',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
           flexWrap: 'wrap',
-          gap: '14px',
-          boxShadow: '0 2px 6px rgba(0,0,0,0.03)'
+          gap: '16px',
+          boxShadow: '0 1px 3px rgba(0,0,0,0.04)'
         }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '20px', flexWrap: 'wrap' }}>
             <div>
               <div style={{ fontSize: '11px', textTransform: 'uppercase', color: 'var(--color-text-light)', fontWeight: 700, letterSpacing: '0.5px' }}>
                 Total Orders
@@ -982,37 +983,37 @@ const AdminDashboard = ({ initialTab }) => {
 
             <div>
               <div style={{ fontSize: '11px', textTransform: 'uppercase', color: '#d97706', fontWeight: 700, letterSpacing: '0.5px' }}>
-                Uncalculated Commissions
+                Pending Calculation
               </div>
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#d97706' }}>
-                {data.filter(o => (o.status || '').toLowerCase() === 'delivered' && (!commissionsMap[o.id] || commissionsMap[o.id].status === 'void')).length}
+                {data.filter(o => (o.status || '').toLowerCase() === 'delivered' && !commissionsMap[o.id]).length}
               </div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <button
               onClick={handleBulkCalculateCommissions}
               disabled={isBulkCalculating}
-              title="Calculate commissions for all delivered orders that do not have active commissions"
+              title="Calculate commissions for all delivered orders not yet calculated"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: '8px',
+                gap: '7px',
                 background: '#0c831f',
                 color: '#ffffff',
                 border: 'none',
                 borderRadius: '8px',
-                padding: '10px 16px',
-                fontSize: '13px',
+                padding: '9px 14px',
+                fontSize: '12.5px',
                 fontWeight: 700,
                 cursor: isBulkCalculating ? 'not-allowed' : 'pointer',
                 opacity: isBulkCalculating ? 0.7 : 1,
                 boxShadow: '0 2px 6px rgba(12, 131, 31, 0.25)'
               }}
             >
-              <Calculator size={16} />
-              <span>{isBulkCalculating ? 'Calculating...' : 'Calculate for all delivered orders'}</span>
+              <Calculator size={15} />
+              <span>{isBulkCalculating ? 'Calculating...' : 'Calculate All Delivered'}</span>
             </button>
 
             <button
@@ -1025,14 +1026,14 @@ const AdminDashboard = ({ initialTab }) => {
                 color: 'var(--color-text)',
                 border: '1px solid var(--color-border)',
                 borderRadius: '8px',
-                padding: '10px 14px',
-                fontSize: '13px',
-                fontWeight: 600,
+                padding: '9px 13px',
+                fontSize: '12.5px',
+                fontWeight: 700,
                 cursor: 'pointer'
               }}
             >
-              <IndianRupee size={15} />
-              <span>Partner Payouts →</span>
+              <IndianRupee size={14} />
+              <span>Payouts & Rules</span>
             </button>
           </div>
         </div>
@@ -1680,30 +1681,42 @@ const AdminDashboard = ({ initialTab }) => {
 
                     const isVoid = comm?.status === 'void';
                     const isPaid = comm?.status === 'paid';
+                    const isNegativeMargin = comm && comm.platform_share !== null && Number(comm.platform_share) < 0;
 
                     return (
                       <div style={{
-                        marginTop: '12px',
-                        padding: '12px 14px',
-                        background: isVoid ? 'var(--color-surface-muted, #f8fafc)' : 'rgba(12, 131, 31, 0.04)',
-                        border: `1px solid ${isVoid ? 'var(--color-border, #e2e8f0)' : 'rgba(12, 131, 31, 0.2)'}`,
-                        borderRadius: '8px',
+                        marginTop: '14px',
+                        padding: '14px',
+                        background: isVoid
+                          ? 'var(--color-surface-muted, #f8fafc)'
+                          : isNegativeMargin
+                            ? 'rgba(239, 68, 68, 0.05)'
+                            : 'rgba(12, 131, 31, 0.04)',
+                        border: `1px solid ${
+                          isVoid
+                            ? 'var(--color-border, #e2e8f0)'
+                            : isNegativeMargin
+                              ? 'rgba(239, 68, 68, 0.35)'
+                              : 'rgba(12, 131, 31, 0.22)'
+                        }`,
+                        borderRadius: '10px',
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: '8px'
+                        gap: '10px'
                       }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <span style={{ fontSize: '12.5px', fontWeight: 800, color: isVoid ? 'var(--color-text-light, #64748b)' : '#0c831f', display: 'flex', alignItems: 'center', gap: '5px' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: '12.5px', fontWeight: 800, color: isVoid ? 'var(--color-text-light, #64748b)' : isNegativeMargin ? '#dc2626' : '#0c831f', display: 'flex', alignItems: 'center', gap: '5px' }}>
                               <IndianRupee size={14} /> Commissions & Margins
                             </span>
                             {comm && (
                               <span style={{
-                                fontSize: '10.5px',
+                                fontSize: '10px',
                                 fontWeight: 800,
                                 textTransform: 'uppercase',
-                                padding: '2px 7px',
+                                padding: '2px 8px',
                                 borderRadius: '6px',
+                                letterSpacing: '0.3px',
                                 background: isPaid ? '#dcfce7' : isVoid ? '#fee2e2' : '#fef3c7',
                                 color: isPaid ? '#15803d' : isVoid ? '#b91c1c' : '#b45309',
                                 border: `1px solid ${isPaid ? '#86efac' : isVoid ? '#fca5a5' : '#fde68a'}`
@@ -1713,85 +1726,109 @@ const AdminDashboard = ({ initialTab }) => {
                             )}
                           </div>
 
-                          {isDelivered && (
-                            <button
-                              type="button"
-                              onClick={() => handleCalculateCommission(o)}
-                              disabled={isCalculatingThis}
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '5px',
-                                background: 'var(--color-surface, #ffffff)',
-                                border: '1px solid var(--color-border, #cbd5e1)',
-                                borderRadius: '8px',
-                                padding: '5px 12px',
-                                fontSize: '11.5px',
-                                fontWeight: 700,
-                                color: 'var(--color-text, #0f172a)',
-                                cursor: isCalculatingThis ? 'not-allowed' : 'pointer',
-                                boxShadow: '0 1px 2px rgba(0,0,0,0.05)'
-                              }}
-                            >
-                              <Calculator size={13} color="#0c831f" />
-                              <span>{isCalculatingThis ? 'Calculating...' : (comm ? 'Recalculate' : 'Calculate Commission')}</span>
-                            </button>
-                          )}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            {comm && !isVoid && (
+                              <button
+                                type="button"
+                                onClick={() => navigate('/payouts')}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: 'transparent',
+                                  border: '1px solid var(--color-border, #cbd5e1)',
+                                  borderRadius: '8px',
+                                  padding: '5px 10px',
+                                  fontSize: '11px',
+                                  fontWeight: 700,
+                                  color: 'var(--color-text-light, #475569)',
+                                  cursor: 'pointer'
+                                }}
+                              >
+                                <span>Payouts →</span>
+                              </button>
+                            )}
+                            {isDelivered && (
+                              <button
+                                type="button"
+                                onClick={() => handleCalculateCommission(o)}
+                                disabled={isCalculatingThis}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  background: comm ? 'var(--color-surface, #ffffff)' : '#0c831f',
+                                  border: comm ? '1px solid var(--color-border, #cbd5e1)' : 'none',
+                                  borderRadius: '8px',
+                                  padding: '5px 12px',
+                                  fontSize: '11.5px',
+                                  fontWeight: 700,
+                                  color: comm ? 'var(--color-text, #0f172a)' : '#ffffff',
+                                  cursor: isCalculatingThis ? 'not-allowed' : 'pointer',
+                                  boxShadow: '0 1px 2px rgba(0,0,0,0.06)'
+                                }}
+                              >
+                                <Calculator size={13} color={comm ? '#0c831f' : '#ffffff'} />
+                                <span>{isCalculatingThis ? 'Calculating...' : (comm ? 'Recalculate' : 'Calculate Commission')}</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {comm ? (
                           <div style={{
                             display: 'grid',
-                            gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
-                            gap: '8px',
-                            background: 'var(--color-surface, #ffffff)',
-                            padding: '10px 12px',
-                            borderRadius: '8px',
-                            border: '1px solid var(--color-border, #e2e8f0)',
-                            fontSize: '12px'
+                            gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))',
+                            gap: '8px'
                           }}>
-                            <div>
-                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '11px' }}>Basket Subtotal</div>
-                              <div style={{ fontWeight: 700, color: 'var(--color-text, #0f172a)' }}>₹{Number(comm.subtotal || 0).toFixed(2)}</div>
+                            <div style={{ background: 'var(--color-surface, #ffffff)', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border, #e2e8f0)' }}>
+                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '10.5px', fontWeight: 600 }}>Basket</div>
+                              <div style={{ fontWeight: 800, fontSize: '13px', color: 'var(--color-text, #0f172a)', marginTop: '2px' }}>₹{Number(comm.subtotal || 0).toFixed(2)}</div>
                             </div>
-                            <div>
-                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '11px' }}>Wholesale Cost</div>
-                              <div style={{ fontWeight: 700, color: comm.wholesale_cost !== null && comm.wholesale_cost !== undefined ? 'var(--color-text, #0f172a)' : '#d97706' }}>
-                                {comm.wholesale_cost !== null && comm.wholesale_cost !== undefined ? `₹${Number(comm.wholesale_cost).toFixed(2)}` : 'Cost Missing'}
+                            <div style={{ background: 'var(--color-surface, #ffffff)', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border, #e2e8f0)' }}>
+                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '10.5px', fontWeight: 600 }}>Platform Fee</div>
+                              <div style={{ fontWeight: 800, fontSize: '13px', color: 'var(--color-text, #0f172a)', marginTop: '2px' }}>
+                                ₹{Math.max(0, Number(comm.subtotal || 0) - Number(comm.shop_share || 0)).toFixed(2)}
                               </div>
                             </div>
-                            <div>
-                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '11px' }}>Delivery Fee</div>
-                              <div style={{ fontWeight: 700, color: 'var(--color-text, #0f172a)' }}>₹{Number(comm.delivery_fee || 0).toFixed(2)}</div>
+                            <div style={{ background: 'var(--color-surface, #ffffff)', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border, #e2e8f0)' }}>
+                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '10.5px', fontWeight: 600 }}>
+                                Delivery{Number(comm.small_order_fee) > 0 ? ' + Small' : ''}
+                              </div>
+                              <div style={{ fontWeight: 800, fontSize: '13px', color: 'var(--color-text, #0f172a)', marginTop: '2px' }}>
+                                ₹{(Number(comm.delivery_fee || 0) + Number(comm.small_order_fee || 0)).toFixed(2)}
+                              </div>
                             </div>
-                            <div>
-                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '11px' }}>Shop Share</div>
-                              <div style={{ fontWeight: 800, color: '#0c831f' }}>₹{Number(comm.shop_share || 0).toFixed(2)}</div>
+                            <div style={{ background: 'var(--color-surface, #ffffff)', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border, #e2e8f0)' }}>
+                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '10.5px', fontWeight: 600 }}>Shop Payout</div>
+                              <div style={{ fontWeight: 800, fontSize: '13px', color: '#0c831f', marginTop: '2px' }}>₹{Number(comm.shop_share || 0).toFixed(2)}</div>
                             </div>
-                            <div>
-                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '11px' }}>Rider Share</div>
-                              <div style={{ fontWeight: 800, color: '#0284c7' }}>₹{Number(comm.rider_share || 0).toFixed(2)}</div>
+                            <div style={{ background: 'var(--color-surface, #ffffff)', padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border, #e2e8f0)' }}>
+                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '10.5px', fontWeight: 600 }}>Rider Payout</div>
+                              <div style={{ fontWeight: 800, fontSize: '13px', color: '#0284c7', marginTop: '2px' }}>₹{Number(comm.rider_share || 0).toFixed(2)}</div>
                             </div>
-                            <div>
-                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '11px' }}>Platform Share</div>
+                            <div style={{ background: 'var(--color-surface, #ffffff)', padding: '8px 10px', borderRadius: '8px', border: `1px solid ${isNegativeMargin ? '#fca5a5' : 'var(--color-border, #e2e8f0)'}` }}>
+                              <div style={{ color: 'var(--color-text-light, #64748b)', fontSize: '10.5px', fontWeight: 600 }}>Net Platform</div>
                               <div style={{
                                 fontWeight: 800,
-                                color: comm.platform_share === null ? '#d97706' : (Number(comm.platform_share) < 0 ? '#ef4444' : '#16a34a')
+                                fontSize: '13px',
+                                marginTop: '2px',
+                                color: comm.platform_share === null ? '#d97706' : (isNegativeMargin ? '#ef4444' : '#16a34a')
                               }}>
                                 {comm.platform_share !== null && comm.platform_share !== undefined ? (
                                   <>
                                     ₹{Number(comm.platform_share).toFixed(2)}
-                                    {Number(comm.platform_share) < 0 && <span style={{ fontSize: '10px', marginLeft: '3px' }}>⚠️ Loss</span>}
+                                    {isNegativeMargin && <span style={{ fontSize: '10px', marginLeft: '4px' }}>(Loss)</span>}
                                   </>
                                 ) : (
-                                  <span style={{ fontStyle: 'italic', fontSize: '11px' }}>N/A (Cost Missing)</span>
+                                  <span style={{ fontStyle: 'italic', fontSize: '11px' }}>N/A</span>
                                 )}
                               </div>
                             </div>
                           </div>
                         ) : (
-                          <div style={{ fontSize: '12px', color: 'var(--color-text-light, #64748b)', fontStyle: 'italic' }}>
-                            Order delivered. Commission not yet calculated. Click "Calculate Commission" above.
+                          <div style={{ fontSize: '12px', color: 'var(--color-text-light, #64748b)' }}>
+                            Delivered order ready for snapshot calculation. Click <strong>Calculate Commission</strong> to record shop, rider, and platform shares.
                           </div>
                         )}
                       </div>

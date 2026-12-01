@@ -31,6 +31,7 @@ export default function DashboardPage() {
     }
   });
   const navigate = useNavigate();
+  const releasingOrdersRef = useRef(new Set());
 
   const riderCode = auth.getCode() || 'RIDER';
 
@@ -150,13 +151,23 @@ export default function DashboardPage() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, payload => {
         fetchOrders();
       }).subscribe();
+
+    const handleWakeSync = () => {
+      if (document.visibilityState === 'visible') {
+        fetchOrders();
+      }
+    };
+    document.addEventListener('visibilitychange', handleWakeSync);
+    window.addEventListener('online', handleWakeSync);
       
     return () => {
       supabase.removeChannel(channel);
+      document.removeEventListener('visibilitychange', handleWakeSync);
+      window.removeEventListener('online', handleWakeSync);
     };
   }, []);
 
-  // 5-Minute Timer check for orders accepted by this rider that are 'Ready for Pickup'
+  // 3-Minute Timer check for orders accepted by this rider that are 'Ready for Pickup'
   useEffect(() => {
     const interval = setInterval(async () => {
       const now = Date.now();
@@ -176,17 +187,28 @@ export default function DashboardPage() {
           updatedTimers[order.id] = leftSec;
 
           // If 3 minutes expired and rider still didn't mark "Out for Delivery"
-          if (leftSec <= 0) {
+          if (leftSec <= 0 && !releasingOrdersRef.current.has(order.id)) {
+            releasingOrdersRef.current.add(order.id);
             console.warn(`[Auto-Unclaim] Rider ${riderCode} exceeded 3 mins for order ${order.id}. Releasing back to pool.`);
-            await supabase
-              .from('orders')
-              .update({
-                accepted_by_rider: null,
-                accepted_at: null
-              })
-              .eq('id', order.id)
-              .eq('accepted_by_rider', riderCode);
-            fetchOrders();
+            try {
+              const prevTimedOut = JSON.parse(localStorage.getItem('timed_out_orders') || '{}');
+              prevTimedOut[order.id] = Date.now();
+              localStorage.setItem('timed_out_orders', JSON.stringify(prevTimedOut));
+            } catch (_) {}
+
+            try {
+              await supabase
+                .from('orders')
+                .update({
+                  accepted_by_rider: null,
+                  accepted_at: null
+                })
+                .eq('id', order.id)
+                .eq('accepted_by_rider', riderCode);
+              await fetchOrders();
+            } finally {
+              releasingOrdersRef.current.delete(order.id);
+            }
           }
         }
       }

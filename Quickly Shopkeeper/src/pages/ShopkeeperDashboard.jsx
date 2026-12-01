@@ -74,6 +74,7 @@ export default function ShopkeeperDashboard() {
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
         if (payload?.new) {
           setOrders(prev => [payload.new, ...prev.filter(o => o.id !== payload.new.id)]);
+          fetchOrders(true);
         }
       })
       .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'orders' }, (payload) => {
@@ -83,8 +84,18 @@ export default function ShopkeeperDashboard() {
       })
       .subscribe();
 
+    const handleWakeSync = () => {
+      if (document.visibilityState === 'visible') {
+        fetchOrders(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleWakeSync);
+    window.addEventListener('online', handleWakeSync);
+
     return () => {
       supabase.removeChannel(channel);
+      document.removeEventListener('visibilitychange', handleWakeSync);
+      window.removeEventListener('online', handleWakeSync);
     };
   }, []);
 
@@ -591,9 +602,9 @@ export default function ShopkeeperDashboard() {
     const subtotal = Math.max(0, (Number(ord.total) || 0) - (Number(ord.delivery_fee) || 0));
     const pct = Number(brandingConfig?.shop_commission_percent) >= 0 ? Number(brandingConfig.shop_commission_percent) : 7;
     const cap = Number(brandingConfig?.shop_commission_cap) >= 0 ? Number(brandingConfig.shop_commission_cap) : 20;
-    const computed = (subtotal * pct) / 100;
-    const share = cap > 0 ? Math.min(cap, computed) : computed;
-    return Math.round(share * 100) / 100;
+    const rawFee = (subtotal * pct) / 100;
+    const platformFee = cap > 0 ? Math.min(cap, rawFee) : rawFee;
+    return Math.round(Math.max(0, subtotal - platformFee) * 100) / 100;
   };
 
   // -------------------------------------------------------------
@@ -637,7 +648,7 @@ export default function ShopkeeperDashboard() {
                 ₹{Math.round(completedOrders.reduce((sum, o) => sum + getShopOrderPayout(o), 0))}
               </span>
               <span className="metric-label">
-                Packing Payout ({brandingConfig?.shop_commission_percent ?? 7}% · Cap ₹{brandingConfig?.shop_commission_cap ?? 20} · SLA {brandingConfig?.shopkeeper_sla_mins ?? 3}m)
+                Store Payout (Subtotal − {brandingConfig?.shop_commission_percent ?? 7}% Fee · Cap ₹{brandingConfig?.shop_commission_cap ?? 20})
               </span>
             </div>
           </div>
